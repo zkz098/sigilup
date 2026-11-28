@@ -26,7 +26,7 @@ std = ["sigilup-core/std", "sigilup-manifest/std"]
 sign = ["std", "sigilup-core/sign", "sigilup-manifest/sign"]
 reqwest = ["std", "dep:reqwest", "dep:tokio"]
 blocking = ["std", "dep:ureq"]
-self-replace = ["std", "dep:self-replace", "dep:tar", "dep:flate2", "dep:zip"]
+self-replace = ["std", "dep:self-replace", "dep:tar", "dep:flate2", "dep:ruzstd", "dep:zip"]
 
 [dependencies]
 serde = { workspace = true }
@@ -44,6 +44,7 @@ ureq = { workspace = true, optional = true }
 
 # Optional cross-platform portable self-replacement
 flate2 = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 self-replace = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }

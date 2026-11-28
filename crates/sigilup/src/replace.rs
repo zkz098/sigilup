@@ -31,6 +31,9 @@ pub enum ReplaceError {
     /// Zip archive error.
     #[error("zip archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
+    /// Zstandard archive error.
+    #[error("zstd archive error: {0}")]
+    Zstd(#[from] ruzstd::decoding::errors::FrameDecoderError),
     /// Underlying I/O error.
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
@@ -43,6 +46,10 @@ pub enum ArchiveFormat {
     Zip,
     /// `.tar.gz` / `.tgz` archive (searches by `file_name() == exe_name`).
     TarGz,
+    /// `.tar.zst` / `.tzst` archive (searches by `file_name() == exe_name`).
+    TarZst,
+    /// `.zst` compressed single executable binary.
+    Zst,
     /// Plain uncompressed executable binary already on disk.
     RawBinary,
 }
@@ -60,6 +67,10 @@ impl ArchiveFormat {
             Self::Zip
         } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
             Self::TarGz
+        } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+            Self::TarZst
+        } else if name.ends_with(".zst") {
+            Self::Zst
         } else {
             Self::RawBinary
         }
@@ -93,6 +104,12 @@ pub fn install_portable_update(
         }
         ArchiveFormat::TarGz => {
             extract_from_targz(verified_archive, staging_dir, exe_name, max_exe_bytes)?
+        }
+        ArchiveFormat::TarZst => {
+            extract_from_tarzst(verified_archive, staging_dir, exe_name, max_exe_bytes)?
+        }
+        ArchiveFormat::Zst => {
+            extract_from_zst(verified_archive, staging_dir, exe_name, max_exe_bytes)?
         }
     };
 
@@ -175,7 +192,42 @@ fn extract_from_targz(
 ) -> Result<PathBuf, ReplaceError> {
     let file = fs::File::open(archive_path)?;
     let gz = flate2::read::GzDecoder::new(BufReader::new(file));
-    let mut tar = tar::Archive::new(gz);
+    extract_from_tar(gz, archive_path, staging_dir, exe_name, max_exe_bytes)
+}
+
+fn extract_from_tarzst(
+    archive_path: &Path,
+    staging_dir: &Path,
+    exe_name: &str,
+    max_exe_bytes: u64,
+) -> Result<PathBuf, ReplaceError> {
+    let file = fs::File::open(archive_path)?;
+    let zst = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))?;
+    extract_from_tar(zst, archive_path, staging_dir, exe_name, max_exe_bytes)
+}
+
+fn extract_from_zst(
+    archive_path: &Path,
+    staging_dir: &Path,
+    exe_name: &str,
+    max_exe_bytes: u64,
+) -> Result<PathBuf, ReplaceError> {
+    let file = fs::File::open(archive_path)?;
+    let mut zst = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))?;
+    let out_path = staging_dir.join(exe_name);
+    copy_bounded(&mut zst, &out_path, max_exe_bytes)?;
+    set_owner_executable(&out_path)?;
+    Ok(out_path)
+}
+
+fn extract_from_tar<R: std::io::Read>(
+    reader: R,
+    archive_path: &Path,
+    staging_dir: &Path,
+    exe_name: &str,
+    max_exe_bytes: u64,
+) -> Result<PathBuf, ReplaceError> {
+    let mut tar = tar::Archive::new(reader);
     for entry_res in tar.entries()? {
         let mut entry = entry_res?;
         let path = entry.path()?.into_owned();
@@ -269,6 +321,18 @@ mod tests {
             ArchiveFormat::TarGz
         );
         assert_eq!(
+            ArchiveFormat::from_path(Path::new("app-linux-x86_64.tar.zst")),
+            ArchiveFormat::TarZst
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("APP.TZST")),
+            ArchiveFormat::TarZst
+        );
+        assert_eq!(
+            ArchiveFormat::from_path(Path::new("app-linux-x86_64.zst")),
+            ArchiveFormat::Zst
+        );
+        assert_eq!(
             ArchiveFormat::from_path(Path::new("app-win.ZIP")),
             ArchiveFormat::Zip
         );
@@ -354,5 +418,87 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         let extracted = extract_from_zip(&archive_path, &staging, "my-app.exe", 1024).unwrap();
         assert_eq!(fs::read(&extracted).unwrap(), payload);
+    }
+
+    #[test]
+    fn extracts_executable_from_tarzst_and_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("release.tar.zst");
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut tar_builder = tar::Builder::new(&mut tar_buf);
+            let payload = b"#!/bin/sh\necho zstd-tar-version\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar_builder
+                .append_data(&mut header, "bin/my-app", &payload[..])
+                .unwrap();
+            tar_builder.finish().unwrap();
+        }
+        let compressed = ruzstd::encoding::compress_to_vec(
+            tar_buf.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        fs::write(&archive_path, compressed).unwrap();
+
+        let staging = dir.path().join("stage-tarzst");
+        fs::create_dir_all(&staging).unwrap();
+
+        let extracted = extract_from_tarzst(&archive_path, &staging, "my-app", 1024).unwrap();
+        assert_eq!(
+            fs::read(&extracted).unwrap(),
+            b"#!/bin/sh\necho zstd-tar-version\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&extracted).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+
+        let oversized = extract_from_tarzst(&archive_path, &staging, "my-app", 5);
+        assert!(matches!(
+            oversized,
+            Err(ReplaceError::OversizedExecutable(5))
+        ));
+
+        let missing = extract_from_tarzst(&archive_path, &staging, "other", 1024);
+        assert!(matches!(
+            missing,
+            Err(ReplaceError::ExecutableNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn extracts_executable_from_zst_and_enforces_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("my-app.zst");
+        let payload = b"#!/bin/sh\necho raw-zstd-version\n";
+        let compressed = ruzstd::encoding::compress_to_vec(
+            &payload[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        fs::write(&archive_path, compressed).unwrap();
+
+        let staging = dir.path().join("stage-zst");
+        fs::create_dir_all(&staging).unwrap();
+
+        let extracted = extract_from_zst(&archive_path, &staging, "my-app", 1024).unwrap();
+        assert_eq!(fs::read(&extracted).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&extracted).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+
+        let oversized = extract_from_zst(&archive_path, &staging, "my-app", 5);
+        assert!(matches!(
+            oversized,
+            Err(ReplaceError::OversizedExecutable(5))
+        ));
     }
 }
