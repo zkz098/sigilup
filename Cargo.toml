@@ -30,7 +30,7 @@ base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 blake3 = { version = "1", default-features = false }
 chacha20 = { version = "0.10", default-features = false, features = ["cipher", "xchacha", "zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.4", default-features = false }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "zeroize"] }
