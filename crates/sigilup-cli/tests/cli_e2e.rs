@@ -317,3 +317,207 @@ fn cli_manifest_supports_inline_asset_notes_file_and_fallback_urls() {
         ]
     );
 }
+
+#[test]
+fn cli_quorum_cosign_and_min_signatures_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice_dir = dir.path().join("alice");
+    let bob_dir = dir.path().join("bob");
+    let dist_dir = dir.path().join("dist");
+    fs::create_dir_all(&dist_dir).unwrap();
+
+    // 1. Generate two independent signing keys
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "keygen",
+                "--out-dir",
+                alice_dir.to_str().unwrap(),
+                "--name",
+                "alice",
+                "--unencrypted",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "keygen",
+                "--out-dir",
+                bob_dir.to_str().unwrap(),
+                "--name",
+                "bob",
+                "--unencrypted",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let alice_pk: sigilup::PublicKeyBundle =
+        serde_json::from_str(&fs::read_to_string(alice_dir.join("alice.pk.json")).unwrap())
+            .unwrap();
+    let bob_pk: sigilup::PublicKeyBundle =
+        serde_json::from_str(&fs::read_to_string(bob_dir.join("bob.pk.json")).unwrap()).unwrap();
+    let combined_pins = sigilup::manifest::KeyPinFile::new(vec![alice_pk, bob_pk]);
+    let pins_path = dir.path().join("sigilup-pins.json");
+    fs::write(
+        &pins_path,
+        serde_json::to_string_pretty(&combined_pins).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Alice signs artifact + manifest
+    let artifact = dist_dir.join("quorum-app.tar.gz");
+    fs::write(&artifact, b"quorum-signed-artifact-bytes").unwrap();
+    let hsig = dist_dir.join("quorum-app.tar.gz.hsig");
+    let manifest = dist_dir.join("latest.hsig.json");
+
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "sign",
+                artifact.to_str().unwrap(),
+                "--key",
+                alice_dir.join("alice.sk.raw").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "manifest",
+                "--version",
+                "1.0.0",
+                "--epoch",
+                "1",
+                "--asset",
+                &format!(
+                    "linux-x86_64=portable:{}:https://example.com/quorum-app.tar.gz",
+                    artifact.display()
+                ),
+                "--out-file",
+                manifest.to_str().unwrap(),
+                "--key",
+                alice_dir.join("alice.sk.raw").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 3. Quorum verification (min_signatures=2) must fail before Bob cosigns
+    assert!(
+        !Command::new(sigilup_bin())
+            .args([
+                "verify",
+                artifact.to_str().unwrap(),
+                "--pins",
+                pins_path.to_str().unwrap(),
+                "--min-signatures",
+                "2",
+            ])
+            .status()
+            .unwrap()
+            .success(),
+        "verify with --min-signatures 2 must fail with only 1 signature"
+    );
+    assert!(
+        !Command::new(sigilup_bin())
+            .args([
+                "guard",
+                "--pins",
+                pins_path.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+                artifact.to_str().unwrap(),
+                "--key",
+                alice_dir.join("alice.sk.raw").to_str().unwrap(),
+                "--min-signatures",
+                "2",
+            ])
+            .status()
+            .unwrap()
+            .success(),
+        "guard with --min-signatures 2 must fail with only 1 signature"
+    );
+
+    // 4. Bob cosigns both the detached .hsig envelope and the signed manifest
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "cosign",
+                hsig.to_str().unwrap(),
+                "--key",
+                bob_dir.join("bob.sk.raw").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "cosign",
+                manifest.to_str().unwrap(),
+                "--key",
+                bob_dir.join("bob.sk.raw").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 5. Duplicate cosign by Bob must be rejected
+    assert!(
+        !Command::new(sigilup_bin())
+            .args([
+                "cosign",
+                manifest.to_str().unwrap(),
+                "--key",
+                bob_dir.join("bob.sk.raw").to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success(),
+        "duplicate cosign by the same key must fail"
+    );
+
+    // 6. Both verify and guard succeed with --min-signatures 2
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "verify",
+                artifact.to_str().unwrap(),
+                "--pins",
+                pins_path.to_str().unwrap(),
+                "--min-signatures",
+                "2",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(sigilup_bin())
+            .args([
+                "guard",
+                "--pins",
+                pins_path.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+                artifact.to_str().unwrap(),
+                "--key",
+                alice_dir.join("alice.sk.raw").to_str().unwrap(),
+                "--min-signatures",
+                "2",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

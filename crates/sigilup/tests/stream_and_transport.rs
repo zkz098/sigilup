@@ -438,4 +438,196 @@ mod blocking_transport_tests {
         assert!(!progress.is_empty());
         assert!(!dir.path().join("demo.bin.part").exists());
     }
+
+    #[test]
+    fn blocking_updater_resumes_partial_download_with_http_range() {
+        let sk = SecretKeyBundle::from_seeds([61u8; 32], [62u8; 32]).unwrap();
+        let trust = TrustStore::from_keys([sk.public_key().clone()]);
+
+        let good_payload = b"0123456789abcdef-blocking-resumed-payload-end".to_vec();
+        let seen_range = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let payload_srv = good_payload.clone();
+        let seen_range_srv = Arc::clone(&seen_range);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let payload_srv = payload_srv.clone();
+                let seen_range_srv = Arc::clone(&seen_range_srv);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+
+                    if path == "/primary/demo.bin" {
+                        // Send 16 bytes with full Content-Length then drop connection mid-stream
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&payload_srv[..16]);
+                    } else if path == "/mirror/demo.bin" {
+                        *seen_range_srv.lock().unwrap() = range_hdr.clone();
+                        let start = range_hdr
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.strip_suffix('-'))
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let slice = &payload_srv[start..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len() - 1,
+                            payload_srv.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(slice);
+                    }
+                });
+            }
+        });
+
+        let digest = ArtifactHasher::hash_bytes(&good_payload);
+        let available = sigilup::manifest::AvailableUpdate {
+            version: sigilup::semver::Version::new(3, 1, 0),
+            security_epoch: 6,
+            notes: String::new(),
+            asset_key: current_platform_base(),
+            asset: PlatformAsset::<()> {
+                kind: "portable".to_string(),
+                url: format!("{base_url}/primary/demo.bin"),
+                fallback_urls: vec![format!("{base_url}/mirror/demo.bin")],
+                digest,
+                metadata: None,
+            },
+        };
+        let _ = trust;
+
+        let updater = BlockingUpdater::default();
+        let dir = tempfile::tempdir().unwrap();
+        let downloaded = updater
+            .download_and_verify(&available, dir.path(), |_, _| {})
+            .unwrap();
+        assert_eq!(std::fs::read(&downloaded).unwrap(), good_payload);
+        assert_eq!(seen_range.lock().unwrap().as_deref(), Some("bytes=16-"));
+        assert!(!dir.path().join("demo.bin.part").exists());
+        assert!(!dir.path().join("demo.bin.part.meta").exists());
+    }
+}
+
+#[cfg(all(feature = "sign", feature = "reqwest"))]
+mod reqwest_resume_tests {
+    use std::sync::Arc;
+
+    use sigilup::core::ArtifactHasher;
+    use sigilup::manifest::{AvailableUpdate, PlatformAsset, current_platform_base};
+    use sigilup::transport::ReqwestUpdater;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn reqwest_updater_resumes_partial_download_with_http_range() {
+        let good_payload = b"0123456789abcdef-reqwest-resumed-payload-end".to_vec();
+        let seen_range = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let payload_srv = good_payload.clone();
+        let seen_range_srv = Arc::clone(&seen_range);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload_srv = payload_srv.clone();
+                let seen_range_srv = Arc::clone(&seen_range_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+
+                    if path == "/primary/demo.bin" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&payload_srv[..16]).await;
+                    } else if path == "/mirror/demo.bin" {
+                        *seen_range_srv.lock().unwrap() = range_hdr.clone();
+                        let start = range_hdr
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.strip_suffix('-'))
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let slice = &payload_srv[start..];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len() - 1,
+                            payload_srv.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let available = AvailableUpdate {
+            version: sigilup::semver::Version::new(3, 2, 0),
+            security_epoch: 7,
+            notes: String::new(),
+            asset_key: current_platform_base(),
+            asset: PlatformAsset::<()> {
+                kind: "portable".to_string(),
+                url: format!("{base_url}/primary/demo.bin"),
+                fallback_urls: vec![format!("{base_url}/mirror/demo.bin")],
+                digest: ArtifactHasher::hash_bytes(&good_payload),
+                metadata: None,
+            },
+        };
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let updater = ReqwestUpdater::new(client);
+        let dir = tempfile::tempdir().unwrap();
+        let downloaded = updater
+            .download_and_verify(&available, dir.path(), |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&downloaded).unwrap(), good_payload);
+        assert_eq!(seen_range.lock().unwrap().as_deref(), Some("bytes=16-"));
+        assert!(!dir.path().join("demo.bin.part").exists());
+        assert!(!dir.path().join("demo.bin.part.meta").exists());
+    }
 }
